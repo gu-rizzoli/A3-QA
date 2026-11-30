@@ -61,6 +61,11 @@ import java.util.stream.Collectors;
 public class BookController {
 
     private static final Logger logger = Logger.getLogger(BookController.class.getName());
+    private static final int MAX_TITLE_LENGTH = 255;
+    private static final int MIN_DESCRIPTION_LENGTH = 50;
+    private static final int MAX_DESCRIPTION_LENGTH = 5000;
+    private static final int MAX_GENRES_LENGTH = 500;
+    private static final String INVALID_BOOK_FILE_MESSAGE = "Invalid book file. Check size, type, and extension.";
 
     @Autowired
     private BookRepository bookRepository;
@@ -1033,48 +1038,67 @@ public class BookController {
 
     private String validateLibrarianBookInput(String title, List<String> genres, String description,
                                               MultipartFile file, MultipartFile coverImage) {
+        String textError = validateBookText(title, genres, description);
+        if (textError != null) return textError;
+        if (file == null || file.isEmpty()) return "Book file is required";
+        if (!fileStorageService.validateFile(file)) return INVALID_BOOK_FILE_MESSAGE;
+        return validateCover(coverImage);
+    }
+
+    private String validateLibrarianBookUpdate(String title, List<String> genres, String description,
+                                               MultipartFile file, MultipartFile coverImage, String status) {
+        String textError = validateBookText(title, genres, description);
+        if (textError != null) return textError;
+        if (file != null && !file.isEmpty() && !fileStorageService.validateFile(file)) {
+            return INVALID_BOOK_FILE_MESSAGE;
+        }
+        String coverError = validateCover(coverImage);
+        if (coverError != null) return coverError;
+        return validateStatus(status);
+    }
+
+    /** Title, genre and description rules shared by the add, update and author-submission flows. */
+    private String validateBookText(String title, List<String> genres, String description) {
         if (title == null || title.trim().isEmpty()) return "Title is required";
-        if (title.trim().length() > 255) return "Title must not exceed 255 characters";
+        if (title.trim().length() > MAX_TITLE_LENGTH) {
+            return "Title must not exceed " + MAX_TITLE_LENGTH + " characters";
+        }
         if (genres == null || genres.isEmpty()) return "Select at least one genre";
-        if (description == null || description.trim().isEmpty()) return "Description is required";
-        if (description.trim().length() < 50) return "Description must be at least 50 characters";
-        if (description.trim().length() > 5000) return "Description must not exceed 5000 characters";
-        if (genres != null && String.join(",", genres).length() > 500) {
+        String descriptionError = validateDescription(description);
+        if (descriptionError != null) return descriptionError;
+        if (String.join(",", genres).length() > MAX_GENRES_LENGTH) {
             return "Selected genres exceed the maximum allowed length";
         }
-        if (file == null || file.isEmpty()) return "Book file is required";
-        if (!fileStorageService.validateFile(file)) return "Invalid book file. Check size, type, and extension.";
+        return null;
+    }
+
+    private String validateDescription(String description) {
+        if (description == null || description.trim().isEmpty()) return "Description is required";
+        int length = description.trim().length();
+        if (length < MIN_DESCRIPTION_LENGTH) {
+            return "Description must be at least " + MIN_DESCRIPTION_LENGTH + " characters";
+        }
+        if (length > MAX_DESCRIPTION_LENGTH) {
+            return "Description must not exceed " + MAX_DESCRIPTION_LENGTH + " characters";
+        }
+        return null;
+    }
+
+    private String validateCover(MultipartFile coverImage) {
         if (!fileStorageService.validateCoverImage(coverImage)) {
             return "Invalid cover image. Upload JPG/PNG and keep size within 5MB.";
         }
         return null;
     }
 
-    private String validateLibrarianBookUpdate(String title, List<String> genres, String description,
-                                               MultipartFile file, MultipartFile coverImage, String status) {
-        if (title == null || title.trim().isEmpty()) return "Title is required";
-        if (title.trim().length() > 255) return "Title must not exceed 255 characters";
-        if (genres == null || genres.isEmpty()) return "Select at least one genre";
-        if (description == null || description.trim().isEmpty()) return "Description is required";
-        if (description.trim().length() < 50) return "Description must be at least 50 characters";
-        if (description.trim().length() > 5000) return "Description must not exceed 5000 characters";
-        if (genres != null && String.join(",", genres).length() > 500) {
-            return "Selected genres exceed the maximum allowed length";
+    private String validateStatus(String status) {
+        if (status == null || status.isBlank()) return null;
+        try {
+            Book.BookStatus.valueOf(status.trim().toUpperCase());
+            return null;
+        } catch (IllegalArgumentException e) {
+            return "Invalid status value";
         }
-        if (file != null && !file.isEmpty() && !fileStorageService.validateFile(file)) {
-            return "Invalid book file. Check size, type, and extension.";
-        }
-        if (!fileStorageService.validateCoverImage(coverImage)) {
-            return "Invalid cover image. Upload JPG/PNG and keep size within 5MB.";
-        }
-        if (status != null && !status.isBlank()) {
-            try {
-                Book.BookStatus.valueOf(status.trim().toUpperCase());
-            } catch (IllegalArgumentException e) {
-                return "Invalid status value";
-            }
-        }
-        return null;
     }
 
     private Long requireLibrarianId(LibraryPrincipal principal) {

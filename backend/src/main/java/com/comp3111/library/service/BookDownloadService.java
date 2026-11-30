@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -34,6 +35,9 @@ public class BookDownloadService {
     private static final Logger logger = Logger.getLogger(BookDownloadService.class.getName());
     private static final double MIN_MATCH_SCORE = 0.40;
     private static final double MIN_ARXIV_ALTERNATIVE_SCORE = 0.85;
+    private static final double ARXIV_GOOD_ENOUGH_SCORE = 0.95;
+    private static final double EXACT_MATCH_SCORE = 1.0;
+    private static final String DEFAULT_ARXIV_TITLE = "Academic Paper";
     private static final String ARXIV_SEARCH_URL = "https://export.arxiv.org/api/query?search_query=all:%s&start=0&max_results=5";
 
     private final RestTemplate restTemplate;
@@ -207,75 +211,12 @@ public class BookDownloadService {
     }
 
     public Optional<DownloadedBook> downloadFromArxiv(String requestedTitle, String requestedAuthor, String requestedKeywords) {
-        List<String> queries = buildArxivQueries(requestedTitle, requestedAuthor, requestedKeywords);
-        DownloadCandidate bestCandidate = null;
-        java.util.Set<String> attemptedPdfUrls = new java.util.LinkedHashSet<>();
-        String normalizedRequestedTitle = normalizeComparableText(requestedTitle);
+        ArxivSearch search = new ArxivSearch(requestedTitle, requestedAuthor, requestedKeywords,
+                normalizeComparableText(requestedTitle));
 
-        for (String query : queries) {
+        for (String query : buildArxivQueries(requestedTitle, requestedAuthor, requestedKeywords)) {
             try {
-                String url = String.format(ARXIV_SEARCH_URL, URLEncoder.encode(query, StandardCharsets.UTF_8));
-                String xml = fetchText(url).orElse(null);
-                if (xml == null || xml.isBlank()) {
-                    logger.info("arXiv query returned empty for: " + query);
-                    continue;
-                }
-
-                NodeList entries = parseEntries(xml);
-
-                for (int i = 0; i < entries.getLength(); i++) {
-                    Element entry = (Element) entries.item(i);
-                    String entryTitle = getFirstText(entry, "title");
-                    if (entryTitle == null || entryTitle.isBlank()) {
-                        entryTitle = "Academic Paper";
-                    }
-                    String entryAuthor = extractArxivAuthorName(entry);
-                    List<String> subjects = extractArxivSubjects(entry);
-                    String pdfUrl = extractArxivPdfUrl(entry);
-                    if (pdfUrl == null) {
-                        logger.info("arXiv entry has no PDF URL: " + entryTitle);
-                        continue;
-                    }
-                    if (!attemptedPdfUrls.add(pdfUrl)) {
-                        continue;
-                    }
-
-                    if (!isExactOrNearExactTitleMatch(requestedTitle, entryTitle)) {
-                        logger.info("Title mismatch - requested: " + requestedTitle + " | found: " + entryTitle);
-                        continue;
-                    }
-
-                        String normalizedEntryTitle = normalizeComparableText(entryTitle);
-                        boolean exactTitleMatch = !normalizedRequestedTitle.isBlank()
-                            && normalizedRequestedTitle.equals(normalizedEntryTitle);
-                        boolean strongPhraseMatch = isStrongTitlePhraseMatch(normalizedRequestedTitle, normalizedEntryTitle);
-
-                        if (!exactTitleMatch && !strongPhraseMatch) {
-                        logger.info("Skipping weak title phrase match for: " + entryTitle);
-                        continue;
-                        }
-
-                    double score = exactTitleMatch
-                            ? 1.0
-                            : calculateMatchScore(requestedTitle, requestedAuthor, requestedKeywords, entryTitle, entryAuthor);
-                    double minRequiredScore = exactTitleMatch ? MIN_MATCH_SCORE : MIN_ARXIV_ALTERNATIVE_SCORE;
-                    if (score < minRequiredScore) {
-                        logger.info("Score too low (" + score + ") for: " + entryTitle);
-                        continue;
-                    }
-
-                    logger.info("Attempting to download arXiv PDF from: " + pdfUrl + " for title: " + entryTitle + " (score=" + score + ")");
-                    Optional<PreparedBookFile> downloadedFile = downloadFileFromUrl(pdfUrl, entryTitle);
-                    if (downloadedFile.isPresent() && (bestCandidate == null || score > bestCandidate.score)) {
-                        logger.info("Successfully downloaded arXiv paper: " + entryTitle);
-                        bestCandidate = new DownloadCandidate(entryTitle, entryAuthor, subjects, downloadedFile.get(), null, pdfUrl, score);
-                        if (exactTitleMatch) {
-                            return Optional.of(bestCandidate.toDownloadedBook());
-                        }
-                    }
-                }
-
-                if (bestCandidate != null && bestCandidate.score >= 0.95) {
+                if (searchArxivQuery(query, search)) {
                     break;
                 }
             } catch (Exception e) {
@@ -283,7 +224,109 @@ public class BookDownloadService {
             }
         }
 
-        return bestCandidate == null ? Optional.empty() : Optional.of(bestCandidate.toDownloadedBook());
+        return search.bestCandidate == null ? Optional.empty() : Optional.of(search.bestCandidate.toDownloadedBook());
+    }
+
+    /** Runs one arXiv query. Returns true when the search can stop (exact match or good-enough candidate). */
+    private boolean searchArxivQuery(String query, ArxivSearch search) throws Exception {
+        String url = String.format(ARXIV_SEARCH_URL, URLEncoder.encode(query, StandardCharsets.UTF_8));
+        String xml = fetchText(url).orElse(null);
+        if (xml == null || xml.isBlank()) {
+            logger.info("arXiv query returned empty for: " + query);
+            return false;
+        }
+
+        NodeList entries = parseEntries(xml);
+        for (int i = 0; i < entries.getLength(); i++) {
+            if (tryArxivEntry((Element) entries.item(i), search)) {
+                return true;
+            }
+        }
+        return search.bestCandidate != null && search.bestCandidate.score >= ARXIV_GOOD_ENOUGH_SCORE;
+    }
+
+    /** Evaluates one arXiv entry. Returns true when an exact-title match was downloaded. */
+    private boolean tryArxivEntry(Element entry, ArxivSearch search) {
+        String entryTitle = resolveArxivTitle(entry);
+        String entryAuthor = extractArxivAuthorName(entry);
+        List<String> subjects = extractArxivSubjects(entry);
+        String pdfUrl = extractArxivPdfUrl(entry);
+        if (pdfUrl == null) {
+            logger.info("arXiv entry has no PDF URL: " + entryTitle);
+            return false;
+        }
+        if (!search.attemptedPdfUrls.add(pdfUrl)) {
+            return false;
+        }
+
+        TitleMatch match = matchArxivTitle(search, entryTitle);
+        if (match == TitleMatch.NONE) {
+            return false;
+        }
+        boolean exactTitleMatch = match == TitleMatch.EXACT;
+        double score = exactTitleMatch
+                ? EXACT_MATCH_SCORE
+                : calculateMatchScore(search.requestedTitle, search.requestedAuthor, search.requestedKeywords,
+                        entryTitle, entryAuthor);
+        double minRequiredScore = exactTitleMatch ? MIN_MATCH_SCORE : MIN_ARXIV_ALTERNATIVE_SCORE;
+        if (score < minRequiredScore) {
+            logger.info("Score too low (" + score + ") for: " + entryTitle);
+            return false;
+        }
+
+        logger.info("Attempting to download arXiv PDF from: " + pdfUrl + " for title: " + entryTitle + " (score=" + score + ")");
+        Optional<PreparedBookFile> downloadedFile = downloadFileFromUrl(pdfUrl, entryTitle);
+        if (downloadedFile.isEmpty() || !search.isBetterThanBest(score)) {
+            return false;
+        }
+        logger.info("Successfully downloaded arXiv paper: " + entryTitle);
+        search.bestCandidate = new DownloadCandidate(entryTitle, entryAuthor, subjects, downloadedFile.get(), null, pdfUrl, score);
+        return exactTitleMatch;
+    }
+
+    private String resolveArxivTitle(Element entry) {
+        String entryTitle = getFirstText(entry, "title");
+        return (entryTitle == null || entryTitle.isBlank()) ? DEFAULT_ARXIV_TITLE : entryTitle;
+    }
+
+    private TitleMatch matchArxivTitle(ArxivSearch search, String entryTitle) {
+        if (!isExactOrNearExactTitleMatch(search.requestedTitle, entryTitle)) {
+            logger.info("Title mismatch - requested: " + search.requestedTitle + " | found: " + entryTitle);
+            return TitleMatch.NONE;
+        }
+        String normalizedEntryTitle = normalizeComparableText(entryTitle);
+        if (!search.normalizedRequestedTitle.isBlank() && search.normalizedRequestedTitle.equals(normalizedEntryTitle)) {
+            return TitleMatch.EXACT;
+        }
+        if (isStrongTitlePhraseMatch(search.normalizedRequestedTitle, normalizedEntryTitle)) {
+            return TitleMatch.PARTIAL;
+        }
+        logger.info("Skipping weak title phrase match for: " + entryTitle);
+        return TitleMatch.NONE;
+    }
+
+    private enum TitleMatch { NONE, PARTIAL, EXACT }
+
+    /** Parameter object holding the state of one arXiv search across queries. */
+    private static final class ArxivSearch {
+        private final String requestedTitle;
+        private final String requestedAuthor;
+        private final String requestedKeywords;
+        private final String normalizedRequestedTitle;
+        private final Set<String> attemptedPdfUrls = new LinkedHashSet<>();
+        private DownloadCandidate bestCandidate;
+
+        private ArxivSearch(String requestedTitle, String requestedAuthor, String requestedKeywords,
+                            String normalizedRequestedTitle) {
+            this.requestedTitle = requestedTitle;
+            this.requestedAuthor = requestedAuthor;
+            this.requestedKeywords = requestedKeywords;
+            this.normalizedRequestedTitle = normalizedRequestedTitle;
+        }
+
+        private boolean isBetterThanBest(double score) {
+            return bestCandidate == null || score > bestCandidate.score;
+        }
     }
 
     private Optional<PreparedBookFile> downloadFileFromUrl(String fileUrl, String title) {

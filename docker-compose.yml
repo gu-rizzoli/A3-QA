@@ -5,7 +5,8 @@ services:
     environment:
       POSTGRES_DB: library_db
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      # senha vem do backend/.env: docker compose --env-file backend/.env up -d
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Defina DB_PASSWORD em backend/.env}
     ports:
       - "5433:5432"
     volumes:
